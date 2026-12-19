@@ -25,12 +25,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import logging
 from contextlib import asynccontextmanager
 
-from .protocol import AcpError
+from astrbot.api import logger
 
-_log = logging.getLogger(__name__)
+from .protocol import AcpError
 
 # 登出前等在手租约退出的上限（秒）。一轮长输出不该把 ``/wb logout`` 拖到它结束。
 _LOGOUT_DRAIN_SECONDS = 5.0
@@ -333,7 +332,7 @@ class AcpRuntimePool:
         deadline = loop.time() + _LOGOUT_DRAIN_SECONDS
         while any(self._busy.values()):
             if loop.time() >= deadline:
-                _log.warning(
+                logger.warning(
                     "pool: logout proceeded with %d model(s) still leased",
                     len(self._busy),
                 )
@@ -358,7 +357,7 @@ class AcpRuntimePool:
         deadline = loop.time() + _LOGOUT_DRAIN_SECONDS
         while self._evicting:
             if loop.time() >= deadline:
-                _log.warning(
+                logger.warning(
                     "pool: logout proceeded with %d eviction(s) still in flight",
                     len(self._evicting),
                 )
