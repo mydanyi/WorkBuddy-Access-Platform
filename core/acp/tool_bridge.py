@@ -272,27 +272,36 @@ class ToolBridge:
 
         return held, []
 
-    def _discard_inline_marker(self, text, *, json_candidate=False):
-        if json_candidate:
-            # The scanner must not mistake tokens inside the object for a
-            # tool marker. Use the end of the decoded object as the boundary.
-            if _INLINE_MARKER_RE.search(text) is None:
-                return None
-            try:
-                _, end = json.JSONDecoder().raw_decode(text, len(text) - len(text.lstrip()))
-            except json.JSONDecodeError:
-                return None
-            if _INLINE_MARKER_RE.match(text[end:].lstrip(" \t")) is None:
-                return None
+    def _discard_inline_marker(self, text, *, object_end=0):
+        match = _INLINE_MARKER_RE.search(text, object_end)
+        if match is None:
+            return None
+        prefix = text[:match.start()]
+        if object_end and not text[object_end:match.start()].strip(" \t"):
             prefix = ""
-        else:
-            match = _INLINE_MARKER_RE.search(text)
-            if match is None:
-                return None
-            prefix = text[:match.start()]
         self._pending_json = self._json_candidate = self._held = ""
         self._state = "discard"
         return prefix
+
+    def _consume_auto_json(self, candidate, *, final=False):
+        self._json_candidate = ""
+        try:
+            start = len(candidate) - len(candidate.lstrip(" \t\r\n"))
+            _, object_end = json.JSONDecoder().raw_decode(candidate, start)
+        except json.JSONDecodeError as exc:
+            # A token rejected before the line break cannot be completed on
+            # the next line. Filter it as ordinary text instead.
+            if not final and exc.pos >= len(candidate.rstrip(" \t\r\n")):
+                self._json_candidate = candidate
+                return ""
+            object_end = 0
+        else:
+            if not final and not candidate[object_end:].strip(" \t\r\n"):
+                self._pending_json = candidate
+                return ""
+        # A literal marker within a decoded object is data, not protocol.
+        prefix = self._discard_inline_marker(candidate, object_end=object_end)
+        return candidate if prefix is None else prefix
 
     def _emit_auto_text(self, text, *, line_end):
         prefix = self._discard_inline_marker(text)
@@ -351,28 +360,12 @@ class ToolBridge:
                     self._state = "discard"
                 return "".join(out)
             if self._json_candidate or lstripped.startswith("{"):
-                if lstripped.startswith("{") and not self._json_candidate:
-                    if self._pending_json:
-                        out.append(self._pending_json)
-                        self._pending_json = ""
-                candidate = self._json_candidate + raw
-                prefix = self._discard_inline_marker(candidate, json_candidate=True)
-                if prefix is not None:
-                    out.append(prefix)
+                if not self._json_candidate and self._pending_json:
+                    out.append(self._pending_json)
+                    self._pending_json = ""
+                out.append(self._consume_auto_json(self._json_candidate + raw))
+                if self._state == "discard":
                     return "".join(out)
-                try:
-                    json.loads(candidate)
-                except json.JSONDecodeError as exc:
-                    # Only continue when the decoder ran out of input. A token
-                    # rejected before the newline cannot be completed on the next line.
-                    if exc.pos >= len(candidate.rstrip(" \t\r\n")):
-                        self._json_candidate = candidate
-                    else:
-                        self._json_candidate = ""
-                        out.append(candidate)
-                else:
-                    self._pending_json = candidate
-                    self._json_candidate = ""
                 continue
             if not line.strip() and self._pending_json:
                 self._pending_json += raw
@@ -435,9 +428,7 @@ class ToolBridge:
             candidate = self._json_candidate + self._held
             if candidate.lstrip().startswith("{"):
                 pending_json = self._pending_json
-                prefix = self._discard_inline_marker(candidate, json_candidate=True)
-                if prefix is not None:
-                    return pending_json + prefix, []
+                return pending_json + self._consume_auto_json(candidate, final=True), []
         return self._pending_json + self._json_candidate + self._held, []
 
     def _parse_calls(self, raw):
