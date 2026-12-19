@@ -14,6 +14,67 @@ from ..errors import ChatStreamError
 
 _NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _MARKER_PREFIX = "WB_TOOL_CALLS:"
+_FOREIGN_TOOL_PREFIX = "]<]minimax"
+_FOREIGN_WRAPPER = re.compile(
+    r"\]<\]minimax\[>\[<tool_call>\r?\n"
+    r"(?:\]<\]minimax\[>\[</[0-9a-f]{12}>\r?\n)?"
+)
+_MAX_WRAPPED_CALL_CHARS = 256 * 1024
+
+
+class ForeignToolTextFilter:
+    """Never emit MiniMax protocol text; quarantine possible leading wrappers."""
+
+    def __init__(self, *, recover_wrapped_call=False):
+        self._pending = ""
+        self._leading = recover_wrapped_call
+        self._wrapped = None
+        self.blocked = False
+
+    def feed(self, chunk):
+        if self.blocked:
+            if self._wrapped is not None:
+                self._hold_wrapped(chunk)
+            return ""
+        text = self._pending + chunk
+        self._pending = ""
+        start = text.find(_FOREIGN_TOOL_PREFIX)
+        if start >= 0:
+            self.blocked = True
+            if self._leading and not text[:start].strip():
+                self._wrapped = []
+                self._wrapped_chars = 0
+                self._hold_wrapped(text[start:])
+            return text[:start]
+        # Only a possible delimiter split across ACP frames needs buffering.
+        for size in range(min(len(text), len(_FOREIGN_TOOL_PREFIX) - 1), 0, -1):
+            if text.endswith(_FOREIGN_TOOL_PREFIX[:size]):
+                self._pending = text[-size:]
+                text = text[:-size]
+                break
+        if self._leading and text.strip():
+            self._leading = False
+        return text
+
+    def _hold_wrapped(self, text):
+        self._wrapped_chars += len(text)
+        if self._wrapped_chars <= _MAX_WRAPPED_CALL_CHARS:
+            self._wrapped.append(text)
+        else:
+            self._wrapped = None
+
+    def wrapped_call_text(self):
+        if self._wrapped is None:
+            return None
+        text = "".join(self._wrapped)
+        wrapper = _FOREIGN_WRAPPER.match(text)
+        if wrapper is None:
+            return None
+        return text[wrapper.end():]
+
+    def finish(self):
+        tail, self._pending = self._pending, ""
+        return tail
 
 
 def _bad(message, status=400):
@@ -166,6 +227,21 @@ class ToolBridge:
         return out
 
     # ---- finish ----------------------------------------------------------
+
+    def recover_wrapped_calls(self, text):
+        # Only the same request's complete native envelope may survive these
+        # stray wrapper lines. Never search past other text or parse MiniMax.
+        if _FOREIGN_TOOL_PREFIX not in text:
+            marker, newline, body = text.partition("\n")
+            if newline and marker.removesuffix("\r") == self.marker:
+                try:
+                    return self._parse_calls(body)
+                except ChatStreamError:
+                    if self._mode == "required":
+                        raise
+        if self._mode == "required":
+            raise ChatStreamError("missing tool call", status=502)
+        return []
 
     def finish(self, complete):
         if self._mode == "auto":

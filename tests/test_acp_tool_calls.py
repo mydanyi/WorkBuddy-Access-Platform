@@ -12,6 +12,8 @@ import sys
 import unittest
 from pathlib import Path
 
+import aiohttp
+
 _HERE = Path(__file__).resolve()
 _SOURCE_ROOT = _HERE.parents[2]
 if str(_SOURCE_ROOT) not in sys.path:
@@ -20,6 +22,7 @@ if str(_SOURCE_ROOT) not in sys.path:
 from astrbot_plugin_workbuddy.core.acp.backend import AcpChatBackend  # noqa: E402
 from astrbot_plugin_workbuddy.core.chat import aggregate_chunks  # noqa: E402
 from astrbot_plugin_workbuddy.core.errors import ChatStreamError  # noqa: E402
+from astrbot_plugin_workbuddy.core.gateway import Gateway  # noqa: E402
 from astrbot_plugin_workbuddy.core.limits import ConcurrencyGate  # noqa: E402
 
 _MARKER_RE = re.compile(r"WB_TOOL_CALLS:([0-9a-f]{16})\n")
@@ -469,6 +472,208 @@ class RequiredToolTests(_Base):
         self.assertNotIn("WB_TOOL_CALLS", text)
         self.assertFalse(_tool_call_deltas(chunks))
         self.assertEqual(_finish_of(chunks), "stop")
+
+
+class ForeignToolProtocolTests(_Base):
+    WRAPPER = "]<]minimax[>[<tool_call>\n"
+    EXTRA_CLOSE = "]<]minimax[>[</0123456789ab>\n"
+    ENVELOPE = (
+        ']<]minimax[>[<tool_call>]<]minimax[>[<invoke name="search_memes'
+        ']<]minimax[>[</name>{"query":"cat"}]<]minimax[>[</invoke>'
+        ']<]minimax[>[</tool_call>'
+    )
+
+    async def test_foreign_tool_envelope_never_reaches_stream_or_completion(self):
+        prefix = "我看看。"
+        for choice in (None, "auto", "none"):
+            with self.subTest(choice=choice):
+                payload = self._payload(
+                    tools=[_SEARCH_MEMES_SCHEMA] if choice else None, tool_choice=choice
+                )
+
+                def respond(_prompt):
+                    return [
+                        {"kind": "text", "text": part}
+                        for part in [prefix, *self.ENVELOPE]
+                    ] + [{"kind": "done", "stop_reason": "end_turn"}]
+
+                chunks = await self._drain(self._make_backend(respond), payload)
+                self.assertEqual(_text_of(chunks), prefix)
+                self.assertFalse(_tool_call_deltas(chunks))
+                choice_out = aggregate_chunks(chunks, payload)["choices"][0]
+                self.assertEqual(choice_out["message"]["content"], prefix)
+                self.assertEqual(choice_out["finish_reason"], "stop")
+
+    async def _assert_no_answer_fails(self, responder, payload):
+        chunks = []
+        with self.assertRaises(ChatStreamError) as failure:
+            async for chunk in self._make_backend(responder).stream(payload):
+                chunks.append(chunk)
+        self.assertEqual(failure.exception.status, 502)
+        self.assertEqual(_text_of(chunks).strip(), "")
+        self.assertFalse(_tool_call_deltas(chunks))
+        self.assertIsNone(_finish_of(chunks))
+        return chunks
+
+    async def test_native_tool_envelope_without_an_answer_is_an_error(self):
+        for choice in (None, "auto", "none"):
+            with self.subTest(choice=choice):
+                payload = self._payload(
+                    tools=[_SEARCH_MEMES_SCHEMA] if choice else None, tool_choice=choice
+                )
+                await self._assert_no_answer_fails(_plain_responder(self.ENVELOPE), payload)
+
+    async def test_unusable_tool_output_is_http_502_instead_of_a_completion(self):
+        def respond(prompt):
+            if "bad continuation" not in prompt:
+                return _plain_responder("normal answer")(prompt)
+            raw_marker = _MARKER_RE.search(prompt)
+            assert raw_marker is not None
+            malformed = self.WRAPPER + "]<]minimax[>[</B_TOOL_CALLS:" + raw_marker[1]
+            malformed += '>\n[{"name":"search_memes","arguments":{"query":"not for display"}}]'
+            return [{"kind": "text", "text": part} for part in malformed] + [
+                {"kind": "done", "stop_reason": "end_turn"}
+            ]
+
+        gateway = Gateway(self._make_backend(respond), api_key="fixture", rpm=60)
+        await gateway.start()
+        self.addAsyncCleanup(gateway.stop)
+        url = f"http://127.0.0.1:{gateway.bound_port}/v1/chat/completions"
+        async with aiohttp.ClientSession(headers={"Authorization": "Bearer fixture"}) as session:
+            for streaming in (False, True):
+                with self.subTest(streaming=streaming):
+                    payload = self._payload(messages=[{"role": "user", "content": "bad continuation"}],
+                                            tools=[_SEARCH_MEMES_SCHEMA], tool_choice="auto")
+                    payload["stream"] = streaming
+                    async with session.post(url, json=payload) as response:
+                        self.assertEqual(response.status, 502)
+                        self.assertEqual(await response.json(), {"error": {
+                            "message": "upstream request failed", "type": "upstream_error", "code": None
+                        }})
+                    payload["messages"] = [{"role": "user", "content": "a new question"}]
+                    async with session.post(url, json=payload) as response:
+                        self.assertEqual(response.status, 200)
+                        self.assertIn("normal answer", await response.text())
+
+    async def test_after_a_reasoning_frame_failed_tool_output_has_no_success_terminator(self):
+        def respond(_):
+            return [{"kind": "thought", "text": "thinking"}, *_plain_responder(self.ENVELOPE)(None)]
+
+        gateway = Gateway(self._make_backend(respond), api_key="fixture", rpm=60)
+        await gateway.start()
+        self.addAsyncCleanup(gateway.stop)
+        url = f"http://127.0.0.1:{gateway.bound_port}/v1/chat/completions"
+        async with aiohttp.ClientSession(headers={"Authorization": "Bearer fixture"}) as session:
+            async with session.post(url, json={**self._payload(), "stream": True}) as response:
+                self.assertEqual(response.status, 200)
+                events = [line[6:] for line in (await response.text()).splitlines() if line.startswith("data: ")]
+        self.assertNotIn("[DONE]", events)
+        frames = [json.loads(event) for event in events]
+        self.assertEqual(frames[-1]["error"]["type"], "upstream_error")
+        self.assertEqual(_text_of(frames).strip(), "")
+        self.assertFalse(_tool_call_deltas(frames))
+        self.assertIsNone(_finish_of(frames))
+        self.assertNotIn("]<]minimax", "".join(events))
+
+    async def test_foreign_envelope_cannot_be_combined_with_a_valid_nonce(self):
+        prefix = "我看看。"
+        payload = self._payload(tools=[_SEARCH_MEMES_SCHEMA], tool_choice="auto")
+
+        def respond(prompt):
+            return [
+                {"kind": "text", "text": prefix + self.ENVELOPE + "\n"},
+                *_split_marker_responder("search_memes", {"query": "cat"})(prompt),
+            ]
+
+        chunks = await self._drain(self._make_backend(respond), payload)
+        self.assertEqual(_text_of(chunks), prefix)
+        self.assertFalse(_tool_call_deltas(chunks))
+
+    def _wrapped_responder(self, wrapper, *, transform=lambda text: text, stop="end_turn"):
+        def respond(prompt):
+            marker = _MARKER_RE.search(prompt)
+            nonce = marker[1] if marker else "0123456789abcdef"
+            body = '[{"name":"search_memes","arguments":{"query":"cat"}}]'
+            native = "WB_TOOL_CALLS:" + nonce + "\n" + body
+            return [
+                {"kind": "text", "text": ch} for ch in wrapper + transform(native)
+            ] + [{"kind": "done", "stop_reason": stop}]
+        return respond
+
+    async def test_observed_wrappers_recover_a_validated_call_without_visible_text(self):
+        for wrapper in (self.WRAPPER, self.WRAPPER + self.EXTRA_CLOSE):
+            with self.subTest(wrapper=wrapper):
+                payload = self._payload(tools=[_SEARCH_MEMES_SCHEMA], tool_choice="auto")
+                chunks = await self._drain(
+                    self._make_backend(self._wrapped_responder(wrapper)), payload
+                )
+                calls = _tool_call_deltas(chunks)
+                self.assertEqual(_text_of(chunks), "")
+                self.assertEqual(_finish_of(chunks), "tool_calls")
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]["function"]["name"], "search_memes")
+                self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"query": "cat"})
+                choice = aggregate_chunks(chunks, payload)["choices"][0]
+                self.assertIn(choice["message"].get("content"), (None, ""))
+                self.assertEqual(choice["finish_reason"], "tool_calls")
+                self.assertEqual(choice["message"]["tool_calls"][0]["function"], calls[0]["function"])
+
+    async def test_observed_wrapper_preserves_named_tool_choice(self):
+        tool_choice = {"type": "function", "function": {"name": "search_memes"}}
+        named = self._payload(tools=[_SEARCH_MEMES_SCHEMA, _SEND_MEME_SCHEMA], tool_choice=tool_choice)
+        chunks = await self._drain(self._make_backend(self._wrapped_responder(self.WRAPPER)), named)
+        self.assertEqual([call["function"]["name"] for call in _tool_call_deltas(chunks)], ["search_memes"])
+        with self.assertRaises(ChatStreamError):
+            await self._drain(self._make_backend(self._wrapped_responder(
+                self.WRAPPER, transform=lambda text: text.replace('"search_memes"', '"send_meme"')
+            )), named)
+
+    async def test_unrelated_tool_text_cannot_be_skipped_to_reach_a_valid_call(self):
+        payload = self._payload(tools=[_SEARCH_MEMES_SCHEMA], tool_choice="auto")
+        for wrapper in (
+            self.WRAPPER + ']<]minimax[>[<invoke name="search_memes">{}\n',
+            self.WRAPPER + self.EXTRA_CLOSE + self.EXTRA_CLOSE,
+        ):
+            with self.subTest(wrapper=wrapper):
+                await self._assert_no_answer_fails(self._wrapped_responder(wrapper), payload)
+
+    async def test_wrapped_invalid_calls_do_not_leak_or_get_dispatched(self):
+        normal = self._payload(tools=[_SEARCH_MEMES_SCHEMA], tool_choice="auto")
+        for transform, stop in (
+            (lambda text: re.sub(r"(?<=WB_TOOL_CALLS:)[0-9a-f]", lambda m: "1" if m[0] == "0" else "0", text, count=1), "end_turn"),
+            (lambda text: text.replace('"search_memes"', '"send_meme"'), "end_turn"),
+            (lambda text: text + "\nnot part of the call", "end_turn"),
+            (lambda text: text.replace('"cat"', '\"]<]minimax[>[<tool_call>\"'), "end_turn"),
+            (lambda text: text, "max_tokens"),
+        ):
+            with self.subTest(stop=stop):
+                await self._assert_no_answer_fails(
+                    self._wrapped_responder(self.WRAPPER, transform=transform, stop=stop), normal
+                )
+        disabled = self._payload(tools=[_SEARCH_MEMES_SCHEMA], tool_choice="none")
+        await self._assert_no_answer_fails(self._wrapped_responder(self.WRAPPER), disabled)
+
+    async def test_wrapper_after_a_public_answer_does_not_reopen_tool_channel(self):
+        prefix = "这句话是正常回答。\n"
+        payload = self._payload(tools=[_SEARCH_MEMES_SCHEMA], tool_choice="auto")
+        backend = self._make_backend(self._wrapped_responder(prefix + self.WRAPPER))
+        chunks = await self._drain(backend, payload)
+        self.assertEqual(_text_of(chunks), prefix)
+        self.assertFalse(_tool_call_deltas(chunks))
+
+    async def test_visibly_truncated_marker_is_not_returned_at_end_of_stream(self):
+        prefix = "先告诉你一声。"
+        chunks = await self._drain(
+            self._make_backend(_plain_responder(prefix + "]<]minimax[")), self._payload()
+        )
+        self.assertEqual(_text_of(chunks), prefix)
+        self.assertFalse(_tool_call_deltas(chunks))
+
+    async def test_ordinary_xml_json_and_closing_brackets_are_not_reserved(self):
+        text = 'MiniMax 文档示例：<tool_call>示例</tool_call> {"labels":["a"]}'
+        chunks = await self._drain(self._make_backend(_plain_responder(text)), self._payload())
+        self.assertEqual(_text_of(chunks), text)
+        self.assertFalse(_tool_call_deltas(chunks))
 
 
 class ToolHistoryTests(_Base):

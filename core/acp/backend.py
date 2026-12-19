@@ -58,7 +58,7 @@ from ..errors import ChatStreamError, UpstreamError
 from ..limits import ConcurrencyGate
 from ..routing import ORDERED_MODEL_ID
 from .client import KIND_DONE
-from .tool_bridge import build_tool_bridge
+from .tool_bridge import ForeignToolTextFilter, build_tool_bridge
 from .protocol import (
     KIND_TEXT,
     KIND_THOUGHT,
@@ -484,7 +484,8 @@ class AcpChatBackend:
         created = int(self._clock())
         emitted_role = False
         emitted_text = False
-        bridge_calls = []
+        emitted_visible_text = False
+        text_filter = ForeignToolTextFilter(recover_wrapped_call=bridge is not None)
 
         async with self._lease(model) as runtime:
             client = self._client
@@ -540,15 +541,14 @@ class AcpChatBackend:
                             # session/update 可能把用户自己那条消息回吐一份；那不是
                             # 助手正文，混进来会让群里重复一遍提问。
                             continue
-                        text = update.get("text") or ""
+                        text = text_filter.feed(update.get("text") or "")
+                        if text and bridge is not None:
+                            text = bridge.feed(text)
                         if not text:
                             continue
-                        if bridge is not None:
-                            text = bridge.feed(text)
-                            if not text:
-                                continue
                         delta = {"content": text}
                         emitted_text = True
+                        emitted_visible_text = emitted_visible_text or bool(text.strip())
                         if not emitted_role:
                             delta["role"] = "assistant"
                             emitted_role = True
@@ -571,11 +571,22 @@ class AcpChatBackend:
 
                     elif kind == KIND_DONE:
                         finish = self._finish_reason(update.get("stop_reason"))
-                        tail = ""
+                        tail = text_filter.finish()
+                        bridge_calls = []
                         if bridge is not None:
-                            tail, bridge_calls = bridge.finish(
-                                complete=(update.get("stop_reason") == STOP_END_TURN)
-                            )
+                            complete = update.get("stop_reason") == STOP_END_TURN
+                            wrapped = text_filter.wrapped_call_text() if complete else None
+                            if wrapped is not None:
+                                bridge_calls = bridge.recover_wrapped_calls(wrapped)
+                            else:
+                                tail = bridge.feed(tail) if tail else ""
+                                bridge_tail, bridge_calls = bridge.finish(
+                                    complete=complete and not text_filter.blocked
+                                )
+                                tail += bridge_tail
+                        if text_filter.blocked and not (bridge_calls or emitted_visible_text or tail.strip()):
+                            _log.warning("acp: rejected an unrecoverable tool response")
+                            raise ChatStreamError("upstream returned an unusable tool response")
                         if tail:
                             delta = {"content": tail}
                             if not emitted_role:
