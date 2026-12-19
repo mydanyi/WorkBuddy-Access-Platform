@@ -14,6 +14,7 @@ from ..errors import ChatStreamError
 
 _NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _MARKER_PREFIX = "WB_TOOL_CALLS:"
+_INLINE_MARKER_RE = re.compile(r"WB_TOOL_CALLS:[0-9a-f]{16}")
 _FOREIGN_TOOL_PREFIX = "]<]minimax"
 _FOREIGN_WRAPPER = re.compile(
     r"\]<\]minimax\[>\[<tool_call>\r?\n"
@@ -271,14 +272,31 @@ class ToolBridge:
 
         return held, []
 
-    def _emit_auto_text(self, text, *, line_end):
-        match = re.search(r"WB_TOOL_CALLS:[0-9a-f]{16}", text)
-        if match is not None:
+    def _discard_inline_marker(self, text, *, json_candidate=False):
+        if json_candidate:
+            # The scanner must not mistake tokens inside the object for a
+            # tool marker. Use the end of the decoded object as the boundary.
+            if _INLINE_MARKER_RE.search(text) is None:
+                return None
+            try:
+                _, end = json.JSONDecoder().raw_decode(text, len(text) - len(text.lstrip()))
+            except json.JSONDecodeError:
+                return None
+            if _INLINE_MARKER_RE.match(text[end:].lstrip(" \t")) is None:
+                return None
+            prefix = ""
+        else:
+            match = _INLINE_MARKER_RE.search(text)
+            if match is None:
+                return None
             prefix = text[:match.start()]
-            self._pending_json = ""
-            self._json_candidate = ""
-            self._held = ""
-            self._state = "discard"
+        self._pending_json = self._json_candidate = self._held = ""
+        self._state = "discard"
+        return prefix
+
+    def _emit_auto_text(self, text, *, line_end):
+        prefix = self._discard_inline_marker(text)
+        if prefix is not None:
             return prefix
         if line_end:
             self._state = None
@@ -321,7 +339,7 @@ class ToolBridge:
                     return "".join(out)
                 continue
             lstripped = line.lstrip()
-            if line.lstrip().startswith(_MARKER_PREFIX):
+            if lstripped.startswith(_MARKER_PREFIX):
                 self._pending_json = ""
                 self._json_candidate = ""
                 if line.strip() == self.marker:
@@ -337,13 +355,24 @@ class ToolBridge:
                     if self._pending_json:
                         out.append(self._pending_json)
                         self._pending_json = ""
-                self._json_candidate += raw
+                candidate = self._json_candidate + raw
+                prefix = self._discard_inline_marker(candidate, json_candidate=True)
+                if prefix is not None:
+                    out.append(prefix)
+                    return "".join(out)
                 try:
-                    json.loads(self._json_candidate)
-                except (ValueError, TypeError):
-                    continue
-                self._pending_json = self._json_candidate
-                self._json_candidate = ""
+                    json.loads(candidate)
+                except json.JSONDecodeError as exc:
+                    # Only continue when the decoder ran out of input. A token
+                    # rejected before the newline cannot be completed on the next line.
+                    if exc.pos >= len(candidate.rstrip(" \t\r\n")):
+                        self._json_candidate = candidate
+                    else:
+                        self._json_candidate = ""
+                        out.append(candidate)
+                else:
+                    self._pending_json = candidate
+                    self._json_candidate = ""
                 continue
             if not line.strip() and self._pending_json:
                 self._pending_json += raw
@@ -403,7 +432,14 @@ class ToolBridge:
                 return "", []
             if len(stripped) >= 3 and self.marker.startswith(stripped):
                 return "", []
+            candidate = self._json_candidate + self._held
+            if candidate.lstrip().startswith("{"):
+                pending_json = self._pending_json
+                prefix = self._discard_inline_marker(candidate, json_candidate=True)
+                if prefix is not None:
+                    return pending_json + prefix, []
         return self._pending_json + self._json_candidate + self._held, []
+
     def _parse_calls(self, raw):
         text = raw
         if not text.strip():

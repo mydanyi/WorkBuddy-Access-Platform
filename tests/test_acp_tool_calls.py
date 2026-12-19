@@ -444,6 +444,42 @@ class RequiredToolTests(_Base):
         self.assertNotIn("[]", text)
         self.assertFalse(_tool_call_deltas(chunks))
 
+    async def test_auto_inline_marker_does_not_expose_buffered_arguments(self):
+        for obj in ('{"meme_id":""}', '{\n  "meme_id": ""\n}'):
+            for suffix in ('', '\n[{"name":"search_memes","arguments":{"query":"cat"}}]'):
+                for size in (1, 4096):
+                    with self.subTest(obj=obj, suffix=bool(suffix), chunk_size=size):
+                        def respond(prompt):
+                            marker = _MARKER_RE.search(prompt)[0]
+                            text = "Intro.\n" + obj + marker + suffix
+                            return [{"kind": "text", "text": text[i:i + size]}
+                                    for i in range(0, len(text), size)] + [
+                                {"kind": "done", "stop_reason": "end_turn"}
+                            ]
+
+                        payload = self._payload(tools=[_SEARCH_MEMES_SCHEMA], tool_choice="auto")
+                        chunks = await self._drain(self._make_backend(respond), payload)
+                        self.assertEqual(_text_of(chunks), "Intro.\n")
+                        self.assertFalse(_tool_call_deltas(chunks))
+
+    async def test_invalid_json_like_prose_survives_a_later_standalone_tool_call(self):
+        text = 'Intro.\n{not JSON}\nAn explanation.\n'
+        for size in (1, 4096):
+            with self.subTest(chunk_size=size):
+                def respond(prompt):
+                    marker = _MARKER_RE.search(prompt)[0]
+                    full = text + marker + '\n[{"name":"search_memes","arguments":{"query":"cat"}}]'
+                    return [{"kind": "text", "text": full[i:i + size]}
+                            for i in range(0, len(full), size)] + [
+                        {"kind": "done", "stop_reason": "end_turn"}
+                    ]
+
+                payload = self._payload(tools=[_SEARCH_MEMES_SCHEMA], tool_choice="auto")
+                chunks = await self._drain(self._make_backend(respond), payload)
+                self.assertEqual(_text_of(chunks), text)
+                self.assertEqual([c["function"]["name"] for c in _tool_call_deltas(chunks)], ["search_memes"])
+                self.assertEqual(_finish_of(chunks), "tool_calls")
+
     async def test_auto_multiline_object_without_marker_preserved(self):
         # A real multiline object without a marker must survive EXACTLY,
         # including whitespace and following prose.
@@ -453,6 +489,17 @@ class RequiredToolTests(_Base):
         chunks = await self._drain(backend, payload)
         self.assertEqual(_text_of(chunks), full)
         self.assertFalse(_tool_call_deltas(chunks))
+
+    async def test_auto_preserves_marker_like_values_inside_json(self):
+        for output in (
+            '{"example":"WB_TOOL_CALLS:0123456789abcdef"}',
+            '{\n  "example":"WB_TOOL_CALLS:0123456789abcdef",\n  "literal":true\n}\n',
+        ):
+            with self.subTest(output=output):
+                payload = self._payload(tools=[_SEARCH_MEMES_SCHEMA], tool_choice="auto")
+                chunks = await self._drain(self._make_backend(_plain_responder(output)), payload)
+                self.assertEqual(_text_of(chunks), output)
+                self.assertFalse(_tool_call_deltas(chunks))
 
     async def test_auto_trailing_wb_prefix_preserved_in_final_chunk(self):
         # Ordinary prose ending with literal "WB_" in a separate final chunk
