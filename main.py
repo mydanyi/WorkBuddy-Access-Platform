@@ -19,12 +19,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import logging
 import os
 import time
 
 import aiohttp
 
+from astrbot.api import logger
 from astrbot.api.star import Context, Star, StarTools, register
 from astrbot.api.event import filter, AstrMessageEvent
 
@@ -56,10 +56,6 @@ PLUGIN_NAME = "astrbot_plugin_workbuddy"
 # 命令回复前最多等这么久把登录链接拿到手：拿到就把链接放进回复里；拿不到就先回
 # 一句"稍后查看"，等链接后到时再补一条通知。测试替换这个常量，不睡真 5 秒。
 _LOGIN_LINK_SECONDS = 5.0
-
-# 模块级 logger 只用于"本该有人看见"的意外：用户可见文案是固定中文，不该承载
-# 诊断信息。
-_log = logging.getLogger(PLUGIN_NAME)
 
 # 签到接口的固定边界。没有用户可配置的 URL：测试在本层替换这个常量，再往下都是
 # 写死的路径拼接。
@@ -301,7 +297,7 @@ class WorkBuddyPlugin(Star):
         except Exception:
             # 这条 except 把任何构造期异常都压成一句"初始化失败"。不打日志，日志里
             # 就真的只剩这一句——真实踩过：网关端口被占和字段读错长得一模一样。
-            _log.exception("workbuddy: runtime construction failed")
+            logger.exception("workbuddy: runtime construction failed")
             await self._release_runtime()
             self._fail("插件初始化失败，请查看日志后重载。")
             return
@@ -318,7 +314,7 @@ class WorkBuddyPlugin(Star):
             # ``self.scheduler.start()``。把这一轮迟到建出来的东西收掉，当作没发生过。
             # 这一步收的是共享字段，所以上面必须排队：并着走的另一轮初始化此刻可能正
             # 握着这些字段，收下去就是把别人的运行时拆了。
-            _log.info("workbuddy: initialization dropped, a teardown overtook it")
+            logger.info("workbuddy: initialization dropped, a teardown overtook it")
             await self._release_runtime()
             return
 
@@ -658,7 +654,7 @@ class WorkBuddyPlugin(Star):
         self._model_refresh_rounds = 0
         self._model_refresh_last_at = None
         self._model_refresh_next_at = time.time() + seconds
-        _log.info(
+        logger.info(
             "workbuddy: model auto-refresh armed, every %d min, first round in %d min",
             seconds // 60,
             seconds // 60,
@@ -705,7 +701,7 @@ class WorkBuddyPlugin(Star):
             try:
                 self._publish_model_options()
             except Exception:  # noqa: BLE001 - a broken publish is not a reason to stop
-                _log.exception("workbuddy: model option publish failed")
+                logger.exception("workbuddy: model option publish failed")
             self._note_model_refresh(catalog, interval_seconds)
 
     def _note_model_refresh(self, catalog, interval_seconds: int) -> None:
@@ -719,7 +715,7 @@ class WorkBuddyPlugin(Star):
         self._model_refresh_next_at = self._model_refresh_last_at + interval_seconds
         self._model_refresh_rounds += 1
         models = catalog.models if catalog is not None else []
-        _log.info(
+        logger.info(
             "workbuddy: model catalog auto-refreshed (round %d, %d models, next in %d min)",
             self._model_refresh_rounds,
             len(models),
@@ -1245,7 +1241,7 @@ class WorkBuddyPlugin(Star):
         except FileNotFoundError:
             return True
         except OSError:
-            _log.warning("legacy credential file could not be removed")
+            logger.warning("legacy credential file could not be removed")
             return False
         return True
 
@@ -1293,7 +1289,7 @@ class WorkBuddyPlugin(Star):
         # 写回去，而命令已经回复"已退出登录"——池子那边写死的规矩，这里也一样。
         await self._drain_retired_pools()
         if any(item.has_live_children for item in self._retired_pools):
-            _log.warning(
+            logger.warning(
                 "logout refused: %d retired acp pool(s) still have live children",
                 len(self._retired_pools),
             )
@@ -1309,7 +1305,7 @@ class WorkBuddyPlugin(Star):
                 purge_failed = True
             except Exception:
                 # 非 AcpError 是代码缺陷，不能混进"请检查权限"里静默掉。
-                _log.exception("acp logout failed unexpectedly")
+                logger.exception("acp logout failed unexpectedly")
                 purge_failed = True
         if scheduler is not None:
             with contextlib.suppress(Exception):

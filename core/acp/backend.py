@@ -48,11 +48,12 @@ import base64
 import contextlib
 import inspect
 import json
-import logging
 import re
 import time
 import uuid
 from contextlib import asynccontextmanager
+
+from astrbot.api import logger
 
 from ..errors import ChatStreamError, UpstreamError
 from ..limits import ConcurrencyGate
@@ -71,8 +72,6 @@ from .protocol import (
     AcpRpcError,
     AcpTimeoutError,
 )
-
-_log = logging.getLogger(__name__)
 
 # 历史段与当前提问段的分隔语。必须自己写死，不能让上游的消息内容冒充分隔。
 _HISTORY_HEADER = "以下是本次对话的历史记录："
@@ -498,7 +497,7 @@ class AcpChatBackend:
                     # 期限内回话。那是上游卡住，按 504 报出去，路由才有机会换下一个
                     # 候选；混进下面那条配置错误的 502 里，一次卡死会被当成路径写错，
                     # 一个候选都不换，管理员收到的仍是那句"服务异常"。
-                    _log.warning(
+                    logger.warning(
                         "acp: the CLI for model %r never finished the handshake: %s",
                         model,
                         exc,
@@ -513,7 +512,7 @@ class AcpChatBackend:
                     # ``ChatStreamError``：路径配错时每个候选都会以同样的方式失败，
                     # 换成 ``UpstreamError`` 会让路由把主备顺序挨个试一遍、再给每个
                     # 模型扣一次 60 秒冷却，最后还是同一个 502。
-                    _log.warning(
+                    logger.warning(
                         "acp: failed to start the CLI for model %r: %s", model, exc
                     )
                     raise ChatStreamError(
@@ -585,7 +584,7 @@ class AcpChatBackend:
                                 )
                                 tail += bridge_tail
                         if text_filter.blocked and not (bridge_calls or emitted_visible_text or tail.strip()):
-                            _log.warning("acp: rejected an unrecoverable tool response")
+                            logger.warning("acp: rejected an unrecoverable tool response")
                             raise ChatStreamError("upstream returned an unusable tool response")
                         if tail:
                             delta = {"content": tail}
@@ -633,7 +632,7 @@ class AcpChatBackend:
                 # 固定的 "upstream request failed"，如果这里也静默，那么"模型名填错"
                 # 和"上游真的挂了"对管理员就是同一件事。ACP 的错误文本只含 code 与
                 # category，是固定投影，不含上游报文。
-                _log.warning("acp: upstream rejected the turn: %s", exc)
+                logger.warning("acp: upstream rejected the turn: %s", exc)
                 raise UpstreamError(502) from None
             except AcpTimeoutError:
                 raise UpstreamError(504) from None
