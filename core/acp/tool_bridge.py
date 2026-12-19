@@ -14,6 +14,68 @@ from ..errors import ChatStreamError
 
 _NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _MARKER_PREFIX = "WB_TOOL_CALLS:"
+_INLINE_MARKER_RE = re.compile(r"WB_TOOL_CALLS:[0-9a-f]{16}")
+_FOREIGN_TOOL_PREFIX = "]<]minimax"
+_FOREIGN_WRAPPER = re.compile(
+    r"\]<\]minimax\[>\[<tool_call>\r?\n"
+    r"(?:\]<\]minimax\[>\[</[0-9a-f]{12}>\r?\n)?"
+)
+_MAX_WRAPPED_CALL_CHARS = 256 * 1024
+
+
+class ForeignToolTextFilter:
+    """Never emit MiniMax protocol text; quarantine possible leading wrappers."""
+
+    def __init__(self, *, recover_wrapped_call=False):
+        self._pending = ""
+        self._leading = recover_wrapped_call
+        self._wrapped = None
+        self.blocked = False
+
+    def feed(self, chunk):
+        if self.blocked:
+            if self._wrapped is not None:
+                self._hold_wrapped(chunk)
+            return ""
+        text = self._pending + chunk
+        self._pending = ""
+        start = text.find(_FOREIGN_TOOL_PREFIX)
+        if start >= 0:
+            self.blocked = True
+            if self._leading and not text[:start].strip():
+                self._wrapped = []
+                self._wrapped_chars = 0
+                self._hold_wrapped(text[start:])
+            return text[:start]
+        # Only a possible delimiter split across ACP frames needs buffering.
+        for size in range(min(len(text), len(_FOREIGN_TOOL_PREFIX) - 1), 0, -1):
+            if text.endswith(_FOREIGN_TOOL_PREFIX[:size]):
+                self._pending = text[-size:]
+                text = text[:-size]
+                break
+        if self._leading and text.strip():
+            self._leading = False
+        return text
+
+    def _hold_wrapped(self, text):
+        self._wrapped_chars += len(text)
+        if self._wrapped_chars <= _MAX_WRAPPED_CALL_CHARS:
+            self._wrapped.append(text)
+        else:
+            self._wrapped = None
+
+    def wrapped_call_text(self):
+        if self._wrapped is None:
+            return None
+        text = "".join(self._wrapped)
+        wrapper = _FOREIGN_WRAPPER.match(text)
+        if wrapper is None:
+            return None
+        return text[wrapper.end():]
+
+    def finish(self):
+        tail, self._pending = self._pending, ""
+        return tail
 
 
 def _bad(message, status=400):
@@ -92,6 +154,8 @@ class ToolBridge:
         self._held = ""
         self._state = None  # None | "text" | "call"
         self._call_buf = []
+        self._pending_json = ""
+        self._json_candidate = ""
         self.directive = self._build_directive()
 
     def _build_directive(self):
@@ -116,7 +180,9 @@ class ToolBridge:
             "",
             "Tool calls are executed by the caller, not by you. Do not use a "
             "CLI, local, shell, or command-line tool.",
-            "Output exactly this marker on its own line:",
+            "Only when you are actually invoking a nonempty tool call, output "
+            "exactly this marker on its own line (never for plain text, and "
+            "never output argument objects alone without a marker):",
             self.marker,
             "Immediately after that marker line, output a JSON array of "
             "objects such as "
@@ -128,6 +194,8 @@ class ToolBridge:
     # ---- streaming filter -------------------------------------------------
 
     def feed(self, chunk):
+        if self._mode == "auto":
+            return self._feed_auto(chunk)
         if self._state == "text":
             return chunk
         if self._state == "call":
@@ -161,7 +229,24 @@ class ToolBridge:
 
     # ---- finish ----------------------------------------------------------
 
+    def recover_wrapped_calls(self, text):
+        # Only the same request's complete native envelope may survive these
+        # stray wrapper lines. Never search past other text or parse MiniMax.
+        if _FOREIGN_TOOL_PREFIX not in text:
+            marker, newline, body = text.partition("\n")
+            if newline and marker.removesuffix("\r") == self.marker:
+                try:
+                    return self._parse_calls(body)
+                except ChatStreamError:
+                    if self._mode == "required":
+                        raise
+        if self._mode == "required":
+            raise ChatStreamError("missing tool call", status=502)
+        return []
+
     def finish(self, complete):
+        if self._mode == "auto":
+            return self._finish_auto(complete)
         if self._state == "call":
             if not complete:
                 raise ChatStreamError("incomplete tool call envelope", status=502)
@@ -186,6 +271,165 @@ class ToolBridge:
             raise ChatStreamError("missing tool call", status=502)
 
         return held, []
+
+    def _discard_inline_marker(self, text, *, object_end=0):
+        match = _INLINE_MARKER_RE.search(text, object_end)
+        if match is None:
+            return None
+        prefix = text[:match.start()]
+        if object_end and not text[object_end:match.start()].strip(" \t"):
+            prefix = ""
+        self._pending_json = self._json_candidate = self._held = ""
+        self._state = "discard"
+        return prefix
+
+    def _consume_auto_json(self, candidate, *, final=False):
+        self._json_candidate = ""
+        try:
+            start = len(candidate) - len(candidate.lstrip(" \t\r\n"))
+            _, object_end = json.JSONDecoder().raw_decode(candidate, start)
+        except json.JSONDecodeError as exc:
+            # A token rejected before the line break cannot be completed on
+            # the next line. Filter it as ordinary text instead.
+            if not final and exc.pos >= len(candidate.rstrip(" \t\r\n")):
+                self._json_candidate = candidate
+                return ""
+            object_end = 0
+        else:
+            if not final and not candidate[object_end:].strip(" \t\r\n"):
+                self._pending_json = candidate
+                return ""
+        # A literal marker within a decoded object is data, not protocol.
+        prefix = self._discard_inline_marker(candidate, object_end=object_end)
+        return candidate if prefix is None else prefix
+
+    def _emit_auto_text(self, text, *, line_end):
+        prefix = self._discard_inline_marker(text)
+        if prefix is not None:
+            return prefix
+        if line_end:
+            self._state = None
+            return text
+        pos = text.rfind("W")
+        if pos != -1:
+            suffix = text[pos:]
+            if _MARKER_PREFIX.startswith(suffix):
+                self._held = suffix
+                self._state = "text"
+                return text[:pos]
+            if suffix.startswith(_MARKER_PREFIX):
+                tail = suffix[len(_MARKER_PREFIX):]
+                if len(tail) < 16 and re.fullmatch(r"[0-9a-f]*", tail):
+                    self._held = suffix
+                    self._state = "text"
+                    return text[:pos]
+        self._held = ""
+        self._state = "text"
+        return text
+
+    def _feed_auto(self, chunk):
+        if self._state == "call":
+            self._call_buf.append(chunk)
+            return ""
+        if self._state == "discard":
+            return ""
+        text = self._held + chunk
+        self._held = ""
+        parts = text.split("\n")
+        self._held = parts.pop()
+        out = []
+        for i, line in enumerate(parts):
+            raw = line + "\n"
+            if self._state == "text":
+                piece = self._emit_auto_text(raw, line_end=True)
+                if piece:
+                    out.append(piece)
+                if self._state == "discard":
+                    return "".join(out)
+                continue
+            lstripped = line.lstrip()
+            if lstripped.startswith(_MARKER_PREFIX):
+                self._pending_json = ""
+                self._json_candidate = ""
+                if line.strip() == self.marker:
+                    self._state = "call"
+                    rest = "\n".join(parts[i + 1:] + [self._held])
+                    self._call_buf.append(rest)
+                    self._held = ""
+                else:
+                    self._state = "discard"
+                return "".join(out)
+            if self._json_candidate or lstripped.startswith("{"):
+                if not self._json_candidate and self._pending_json:
+                    out.append(self._pending_json)
+                    self._pending_json = ""
+                out.append(self._consume_auto_json(self._json_candidate + raw))
+                if self._state == "discard":
+                    return "".join(out)
+                continue
+            if not line.strip() and self._pending_json:
+                self._pending_json += raw
+                continue
+            if self._pending_json:
+                out.append(self._pending_json)
+                self._pending_json = ""
+            piece = self._emit_auto_text(raw, line_end=True)
+            if piece:
+                out.append(piece)
+            if self._state == "discard":
+                return "".join(out)
+        tail = self._held
+        self._held = ""
+        if self._state == "text":
+            if tail:
+                piece = self._emit_auto_text(tail, line_end=False)
+                if piece:
+                    out.append(piece)
+            return "".join(out)
+        if self._state == "call":
+            if tail:
+                self._call_buf.append(tail)
+            return "".join(out)
+        if self._state == "discard":
+            return "".join(out)
+        if not tail:
+            return "".join(out)
+        lstripped = tail.lstrip()
+        if (self._json_candidate or not lstripped
+                or lstripped.startswith("{")
+                or lstripped.startswith(_MARKER_PREFIX)
+                or _MARKER_PREFIX.startswith(lstripped)):
+            self._held = tail
+            return "".join(out)
+        if self._pending_json:
+            out.append(self._pending_json)
+            self._pending_json = ""
+        piece = self._emit_auto_text(tail, line_end=False)
+        if piece:
+            out.append(piece)
+        return "".join(out)
+
+    def _finish_auto(self, complete):
+        if self._state == "call":
+            if complete:
+                try:
+                    return "", self._parse_calls("".join(self._call_buf))
+                except ChatStreamError:
+                    return "", []
+            return "", []
+        if self._state == "discard":
+            return "", []
+        stripped = self._held.strip()
+        if self._state != "text":
+            if stripped.startswith(_MARKER_PREFIX):
+                return "", []
+            if len(stripped) >= 3 and self.marker.startswith(stripped):
+                return "", []
+            candidate = self._json_candidate + self._held
+            if candidate.lstrip().startswith("{"):
+                pending_json = self._pending_json
+                return pending_json + self._consume_auto_json(candidate, final=True), []
+        return self._pending_json + self._json_candidate + self._held, []
 
     def _parse_calls(self, raw):
         text = raw
