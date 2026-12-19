@@ -8,7 +8,7 @@
 
 聊天、签到、管理员通知，在 AstrBot 里一起打理。
 
-[![版本](https://img.shields.io/badge/WorkBuddy-0.4.2-6d7fe8)](https://github.com/mydanyi/WorkBuddy-Access-Platform/releases)
+[![版本](https://img.shields.io/badge/WorkBuddy-0.4.3-6d7fe8)](https://github.com/mydanyi/WorkBuddy-Access-Platform/releases)
 [![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.27.4%2C%3C5-52b9b2)](https://github.com/AstrBotDevs/AstrBot)
 [![许可](https://img.shields.io/badge/License-MIT-f0bc68)](LICENSE)
 
@@ -31,10 +31,9 @@ AstrBot 同一个容器里，插件按需把它拉起来，一个模型一条进
 prompt 交给 CLI，AstrBot 的 Provider 体系还是你在用的那一套，不用换客户端，也没有额外
 的网页控制台。
 
-有件事得先说清楚：这条路只走文本。请求里的 `tools` 不会被翻译成 CLI 的工具调用，历史里
-`role="tool"` 的消息也会被丢掉，流里回来的只有正文和思考过程，没有 OpenAI 那种
-`tool_calls`。所以把工具类插件挂在它后面不会生效。CLI 自己的工具是另一道开关（`--tools`，
-默认关掉）。
+所选模型支持图片时，可向它发送图片、图文消息和引用图。通过 AstrBot 启用的工具仍由
+AstrBot 执行；网关返回 OpenAI 兼容的 `tool_calls`，并在后续请求中保留匹配的工具结果。
+这不需要开启 CodeBuddy CLI 自己的内置工具。
 
 ### 模型清单从本机 CLI 里读
 
@@ -65,7 +64,7 @@ prompt 交给 CLI，AstrBot 的 Provider 体系还是你在用的那一套，不
 默认 2 条。正在出字的那条永远不会被淘汰——杀掉一个正在回答的进程，比多占几十兆内存
 严重得多。
 
-内置工具默认是关的（`acp.tools` 留空）。群里的消息永远不能驱动服务器执行命令。
+CodeBuddy CLI 内置工具默认关闭（`acp.tools` 留空）；AstrBot 工具的权限由 AstrBot 管理。
 
 ### 每天签到
 
@@ -141,7 +140,7 @@ prompt 交给 CLI，AstrBot 的 Provider 体系还是你在用的那一套，不
 
 - 只支持**单个 WorkBuddy（CN）账号**，不合并多账号，也不是 WorkBuddy 客户端替身。
 - 这是**非官方插件**，与腾讯没有背书关系，也不提供官方支持。
-- 凭据存在容器里 CLI 自己的目录下。容器重建会丢，需要重新 `/wb login`；要留住就挂卷。
+- 登录凭据位于插件数据目录。重建容器时请保留 AstrBot 的数据卷；如果凭据丢失，在管理员私聊执行 `/wb login` 重新登录。
 - CLI 的模型清单、配额与可用性随服务端变化，插件只能按观测到的行为实现，不保证长期可用。
 - 主备顺序调用只是本地选择策略，**不能**突破账号或 IP 级的限流。
 
