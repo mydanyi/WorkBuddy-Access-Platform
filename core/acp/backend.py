@@ -136,14 +136,15 @@ def _content_text(content):
     return None
 
 
+def _user_image_parts(content):
+    if isinstance(content, list):
+        yield from (part for part in content if isinstance(part, dict) and part.get("type") == "image_url")
+
+
 def _user_images(content):
     """Return real ACP image blocks from a message's content; malformed input raises 400."""
-    if not isinstance(content, list):
-        return []
     images = []
-    for part in content:
-        if not isinstance(part, dict) or part.get("type") != "image_url":
-            continue
+    for part in _user_image_parts(content):
         image_url = part.get("image_url")
         if not isinstance(image_url, dict):
             raise ChatStreamError("malformed image block", status=400)
@@ -205,36 +206,50 @@ def _render_tool_call(call):
     }
 
 
+_TOOL_IMAGE_LABEL = re.compile(r"\[Image from tool '([^'\r\n]+)', path='[^\r\n]+'\]")
+
+
+def _is_tool_image_message(content, tool_names):
+    # AstrBot appends a user-role message with caption/image pairs immediately
+    # after matched tool results. It is part of the ongoing tool turn.
+    if not isinstance(content, list) or not content or len(content) % 2:
+        return False
+    for caption, image in zip(content[::2], content[1::2]):
+        if not (isinstance(caption, dict) and caption.get("type") == "text"
+                and isinstance(caption.get("text"), str)
+                and isinstance(image, dict) and image.get("type") == "image_url"):
+            return False
+        match = _TOOL_IMAGE_LABEL.fullmatch(caption["text"])
+        if not match or match[1] not in tool_names:
+            return False
+    return True
+
+
 def build_prompt(payload, *, tool_directive="", image_blocks=None):
-    """把 AstrBot 的 ``messages`` 摊平成一段自包含的 prompt 文本。
+    """Flatten chat messages, appending only current-turn images to ``image_blocks``."""
+    text, _ = _build_prompt(payload, tool_directive=tool_directive, image_blocks=image_blocks)
+    return text
 
-    返回 ``str``；没有可发的用户消息时返回 ``None``（调用方转成 400）。
 
-    规则：
-    * ``system`` / ``developer`` 只认第一条**非空白**的（空串等于没写，不许占位）；
-    * ``tool_directive`` 非空时紧跟在该 system 之后、历史之前单独成段；
-    * 保留 ``user`` / ``assistant`` 文本；``assistant`` 的 ``tool_calls`` 会以 JSON
-      数据行写入历史；紧随其后的 ``tool`` 结果只在与上一批 assistant 的 tool_call
-      id 匹配时保留，孤儿 tool 消息直接丢弃；
-    * **最后一条必须是 user 且非空白**，或者是一条已被匹配、且之前确有 user 的
-      tool 结果，否则视为没有可回答的问题。末条 user 若内容是纯图片/空数组
-      （取不到文本）也算没有——绝不能退回去把上一条老问题当成本轮问题再答一遍。
-    """
+def _build_prompt(payload, *, tool_directive, image_blocks):
+    """Return the ACP prompt and whether the current request continues a tool call."""
     messages = payload.get("messages") if isinstance(payload, dict) else None
     if not isinstance(messages, list):
-        return None
+        return None, False
 
     system_text = None
     turns = []
+    user_content = {}
+    current_start = None
     pending_calls = {}
-    pending_user_seen = False
     consumed_ids = set()
 
     for message in messages:
         if not isinstance(message, dict):
             continue
         role = message.get("role")
-        text = _content_text(message.get("content"))
+        content = message.get("content")
+        text = _content_text(content)
         if role in ("system", "developer"):
             # 只认第一条**有内容**的：空串等于没写。按"第一条非 None"取的话，
             # ``[system(""), system("Return JSON"), user("Hi")]`` 会被第一条空指令
@@ -244,22 +259,17 @@ def build_prompt(payload, *, tool_directive="", image_blocks=None):
                 system_text = text
             continue
         if role == "user":
+            tool_image = (
+                current_start is not None
+                and turns[-1][0] == "工具"
+                and _is_tool_image_message(content, {pending_calls[cid]["name"] for cid in consumed_ids})
+            )
+            if not tool_image:
+                current_start = len(turns)
+            user_content[len(turns)] = content
+            turns.append(("工具图片" if tool_image else "用户", text))
             pending_calls = {}
             consumed_ids = set()
-            user_images = _user_images(message.get("content")) if image_blocks is not None else []
-            if image_blocks is not None and user_images:
-                first_label = len(image_blocks) + 1
-                labels = [
-                    "[图片 {}]".format(first_label + index)
-                    for index in range(len(user_images))
-                ]
-                text = "{}\n{}".format(text, "\n".join(labels)) if text else "\n".join(labels)
-                image_blocks.extend(user_images)
-            if text is not None:
-                turns.append(("用户", text))
-                pending_user_seen = True
-            else:
-                turns.append(("用户", None))
             continue
         if role == "assistant":
             pending_calls = {}
@@ -325,36 +335,45 @@ def build_prompt(payload, *, tool_directive="", image_blocks=None):
             continue
         # 其余角色（如 function）整条忽略。
 
-    if not turns:
-        return None
-    last_role, last_text = turns[-1]
-    if last_role == "用户":
-        if last_text is None or not last_text.strip():
-            return None
-    elif last_role == "工具":
-        if not pending_user_seen:
-            return None
-    else:
-        return None
+    if current_start is None or turns[-1][0] not in {"用户", "工具", "工具图片"}:
+        return None, False
 
-    history = [
-        (label, text)
-        for label, text in turns[:-1]
-        if text is not None and text.strip()
-    ]
+    images = []
+    for index, content in user_content.items():
+        label, text = turns[index]
+        if index < current_start:
+            labels = ["[历史图片未附]"] if next(_user_image_parts(content), None) is not None else []
+        elif image_blocks is not None:
+            attached = _user_images(content)
+            first = len(image_blocks) + len(images) + 1
+            labels = [f"[图片 {number}]" for number in range(first, first + len(attached))]
+            images.extend(attached)
+        else:
+            labels = []
+        if labels:
+            turns[index] = (label, "\n".join([text, *labels] if text else labels))
+
+    # Do not fall back to the previous question if the current one is empty.
+    current_text = turns[current_start][1]
+    if not current_text or not current_text.strip():
+        return None, False
+    if image_blocks is not None:
+        image_blocks.extend(images)
+
+    def render_turns(rows):
+        return [_neutralize(f"{label}：{text.strip()}") for label, text in rows if text and text.strip()]
 
     parts = []
     if system_text is not None and system_text.strip():
         parts.append(_neutralize(system_text.strip()))
     if tool_directive:
         parts.append(tool_directive)
+    history = render_turns(turns[:current_start])
     if history:
-        parts.append(_HISTORY_HEADER)
-        for label, text in history:
-            parts.append(_neutralize("{}：{}".format(label, text.strip())))
-        parts.append(_CURRENT_HEADER)
-    parts.append(_neutralize(last_text.strip()) if last_text else "")
-    return "\n\n".join(parts)
+        parts.extend([_HISTORY_HEADER, *history, _CURRENT_HEADER])
+    parts.append(_neutralize(current_text.strip()))
+    parts.extend(render_turns(turns[current_start + 1:]))
+    return "\n\n".join(parts), turns[-1][0] != "用户"
 
 
 class AcpChatBackend:
@@ -462,7 +481,7 @@ class AcpChatBackend:
     async def _stream(self, payload):
         bridge = build_tool_bridge(payload)
         image_blocks = []
-        prompt_text = build_prompt(
+        prompt_text, tool_continuation = _build_prompt(
             payload,
             tool_directive=bridge.directive if bridge else "",
             image_blocks=image_blocks,
@@ -484,7 +503,9 @@ class AcpChatBackend:
         emitted_role = False
         emitted_text = False
         emitted_visible_text = False
-        text_filter = ForeignToolTextFilter(recover_wrapped_call=bridge is not None)
+        text_filter = ForeignToolTextFilter(
+            recover_wrapped_call=bridge is not None, tool_continuation=tool_continuation
+        )
 
         async with self._lease(model) as runtime:
             client = self._client
@@ -543,15 +564,17 @@ class AcpChatBackend:
                         text = text_filter.feed(update.get("text") or "")
                         if text and bridge is not None:
                             text = bridge.feed(text)
-                        if not text:
-                            continue
-                        delta = {"content": text}
-                        emitted_text = True
-                        emitted_visible_text = emitted_visible_text or bool(text.strip())
-                        if not emitted_role:
-                            delta["role"] = "assistant"
-                            emitted_role = True
-                        yield self._chunk(stream_id, created, delta, model=model)
+                        if text:
+                            delta = {"content": text}
+                            emitted_text = True
+                            emitted_visible_text = emitted_visible_text or bool(text.strip())
+                            if not emitted_role:
+                                delta["role"] = "assistant"
+                                emitted_role = True
+                            yield self._chunk(stream_id, created, delta, model=model)
+                        if text_filter.native_blocked:
+                            logger.warning("acp: rejected an unrecoverable tool response")
+                            raise ChatStreamError("upstream returned an unusable tool response")
 
                     elif kind == KIND_THOUGHT:
                         thought = update.get("text") or ""
