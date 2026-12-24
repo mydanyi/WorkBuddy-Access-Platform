@@ -595,6 +595,83 @@ class ForeignToolProtocolTests(_Base):
                 )
                 await self._assert_no_answer_fails(_plain_responder(self.ENVELOPE), payload)
 
+    @staticmethod
+    def _after_tool():
+        return [
+            {"role": "user", "content": "Where did that phrase come from?"},
+            {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "call_1", "type": "function",
+                "function": {"name": "search_memes", "arguments": '{"query":"cat"}'},
+            }]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "An older entry has it."},
+        ]
+
+    @staticmethod
+    def _native_continuation(prompt, *, size=3, prefix=""):
+        preamble = "I'll check the actual images and the quoted message to pin down where that came from."
+        tags = "<tool_calls:012345ab><tool_call:012345ab>"
+        marker = _MARKER_RE.search(prompt)
+        call = (marker[0] if marker else "WB_TOOL_CALLS:0123456789abcdef\n") + '[{"name":"search_memes","arguments":{"query":"not a second call"}}]'
+        text = preamble + tags + call
+        return ([{"kind": "text", "text": prefix}] if prefix else []) + [
+            {"kind": "text", "text": text[i:i + size]} for i in range(0, len(text), size)
+        ] + [{"kind": "done", "stop_reason": "end_turn"}]
+
+    async def test_native_continuation_is_neither_prose_nor_a_second_call(self):
+        for choice in ("auto", "none"):
+            for size in (1, 3, 4096):
+                with self.subTest(choice=choice, size=size):
+                    payload = self._payload(messages=self._after_tool(), tools=[_SEARCH_MEMES_SCHEMA], tool_choice=choice)
+                    await self._assert_no_answer_fails(lambda prompt: self._native_continuation(prompt, size=size), payload)
+
+    async def test_native_continuation_errors_in_both_http_transports(self):
+        gateway = Gateway(self._make_backend(self._native_continuation), api_key="fixture", rpm=60)
+        await gateway.start()
+        self.addAsyncCleanup(gateway.stop)
+        url = f"http://127.0.0.1:{gateway.bound_port}/v1/chat/completions"
+        async with aiohttp.ClientSession(headers={"Authorization": "Bearer fixture"}) as session:
+            for streaming in (False, True):
+                with self.subTest(streaming=streaming):
+                    payload = self._payload(messages=self._after_tool(), tools=[_SEARCH_MEMES_SCHEMA], tool_choice="auto")
+                    async with session.post(url, json={**payload, "stream": streaming}) as response:
+                        self.assertEqual(response.status, 502)
+                        self.assertEqual((await response.json())["error"]["type"], "upstream_error")
+
+    async def test_native_continuation_after_a_complete_line_aborts_the_sse(self):
+        good_line = "I found the reference.\n"
+        gateway = Gateway(self._make_backend(lambda p: self._native_continuation(p, prefix=good_line)),
+                          api_key="fixture", rpm=60)
+        await gateway.start()
+        self.addAsyncCleanup(gateway.stop)
+        url = f"http://127.0.0.1:{gateway.bound_port}/v1/chat/completions"
+        payload = self._payload(messages=self._after_tool(), tools=[_SEARCH_MEMES_SCHEMA], tool_choice="auto")
+        async with aiohttp.ClientSession(headers={"Authorization": "Bearer fixture"}) as session:
+            async with session.post(url, json={**payload, "stream": True}) as response:
+                self.assertEqual(response.status, 200)
+                events = [line[6:] for line in (await response.text()).splitlines() if line.startswith("data: ")]
+        self.assertNotIn("[DONE]", events)
+        frames = [json.loads(event) for event in events]
+        self.assertEqual(_text_of(frames), good_line)
+        self.assertEqual(frames[-1]["error"]["type"], "upstream_error")
+        self.assertIsNone(_finish_of(frames))
+
+    async def test_native_tag_without_a_bridge_does_not_reach_public_text(self):
+        payload = self._payload()
+        for tag in ("<tool_call:012345ab>", "<tool_calls:012345ab>", "</tool_call:012345ab>"):
+            with self.subTest(tag=tag):
+                await self._assert_no_answer_fails(_plain_responder(tag), payload)
+
+    async def test_clean_continuation_still_supports_text_and_valid_second_tool(self):
+        payload = self._payload(messages=self._after_tool(), tools=[_SEARCH_MEMES_SCHEMA], tool_choice="auto")
+        for text in ("这条是旧消息，不是你说的。", "普通 XML：<tool_call>示例</tool_call>"):
+            chunks = await self._drain(self._make_backend(_plain_responder(text)), payload)
+            self.assertEqual(_text_of(chunks), text)
+            self.assertEqual(_finish_of(chunks), "stop")
+        chunks = await self._drain(self._make_backend(_split_marker_responder("search_memes", {"query": "cat"})), payload)
+        self.assertEqual([c["function"]["name"] for c in _tool_call_deltas(chunks)], ["search_memes"])
+        self.assertEqual(_text_of(chunks), "")
+        self.assertEqual(_finish_of(chunks), "tool_calls")
+
     async def test_unusable_tool_output_is_http_502_instead_of_a_completion(self):
         def respond(prompt):
             if "bad continuation" not in prompt:
