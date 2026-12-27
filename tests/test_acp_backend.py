@@ -43,6 +43,29 @@ from astrbot_plugin_workbuddy.core.errors import (  # noqa: E402
 _FAKE = str(_HERE.parent / "fake_acp_cli.py")
 
 
+def _image(data):
+    return {"type": "image_url", "image_url": {
+        "url": "data:image/png;base64," + base64.b64encode(data).decode(),
+    }}
+
+
+def _text(text):
+    return {"type": "text", "text": text}
+
+
+def _tool_image_messages():
+    return [
+        {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "call_read_1", "type": "function",
+            "function": {"name": "read_photo", "arguments": "{}"},
+        }]},
+        {"role": "tool", "tool_call_id": "call_read_1", "content": "photo ready"},
+        {"role": "user", "content": [
+            _text("[Image from tool 'read_photo', path='/fixture.png']"), _image(b"tool photo"),
+        ]},
+    ]
+
+
 def _argv(scenario):
     return [sys.executable, _FAKE, "--scenario", scenario]
 
@@ -95,6 +118,28 @@ class BuildPromptTests(unittest.TestCase):
             }
         )
         self.assertEqual(text, "看图")
+
+    def test_only_old_image_does_not_make_an_empty_current_question_answerable(self):
+        blocks = []
+        result = build_prompt({"messages": [
+            {"role": "user", "content": [_image(b"old")]},
+            {"role": "assistant", "content": "图片收到了"},
+            {"role": "user", "content": []},
+        ]}, image_blocks=blocks)
+        self.assertIsNone(result)
+        self.assertEqual(blocks, [])
+
+    def test_tool_image_without_matching_result_counts_as_new_user_input(self):
+        messages = _tool_image_messages()
+        messages[1]["tool_call_id"] = "call_unmatched"
+        blocks = []
+        prompt = build_prompt({"messages": [
+            {"role": "user", "content": [_text("prev"), _image(b"previous user photo")]},
+            *messages,
+        ]}, image_blocks=blocks)
+        self.assertEqual([base64.b64decode(b["data"]) for b in blocks], [b"tool photo"])
+        self.assertIn("用户：prev\n[历史图片未附]", prompt)
+        self.assertTrue(prompt.split("以上是历史。下面是当前提问：", 1)[1].strip().startswith("[Image from tool"))
 
     def test_tool_messages_are_dropped(self):
         text = build_prompt(
@@ -338,6 +383,62 @@ class StreamShapeTests(BackendTestCase):
         image = next(b for b in blocks if b.get("type") == "image")
         self.assertEqual(image["mimeType"], "image/png")
         self.assertEqual(image["data"], base64.b64encode(raw).decode())
+
+    async def test_qq_text_does_not_resend_the_old_quoted_meme(self):
+        messages = [
+            {"role": "user", "content": [_text("引用了亚托莉的旧回复"), _image(b"old meme")]},
+            {"role": "assistant", "content": "有人用过那个表情。"},
+            {"role": "user", "content": "你是高性能的机器人吗"},
+        ]
+        await self._collect(_payload(messages=messages))
+        stats = await self.transport.request("test/stats", {})
+        blocks = stats["last_prompt_blocks"]
+        self.assertEqual([b["type"] for b in blocks], ["text"])
+        self.assertIn("用户：引用了亚托莉的旧回复\n[历史图片未附]", blocks[0]["text"])
+        self.assertTrue(blocks[0]["text"].endswith("你是高性能的机器人吗"))
+
+    async def test_old_meme_does_not_take_the_number_of_current_attachments(self):
+        messages = [
+            {"role": "user", "content": [_image(b"old meme")]},
+            {"role": "assistant", "content": "旧表情"},
+            {"role": "user", "content": [_text("请看我这次引用的两张图"), _image(b"one"), _image(b"two")]},
+        ]
+        await self._collect(_payload(messages=messages))
+        stats = await self.transport.request("test/stats", {})
+        text, *images = stats["last_prompt_blocks"]
+        self.assertEqual([base64.b64decode(b["data"]) for b in images], [b"one", b"two"])
+        history, current = text["text"].split("以上是历史。下面是当前提问：", 1)
+        self.assertNotIn("[图片 1]", history)
+        self.assertEqual(current.strip().splitlines()[-2:], ["[图片 1]", "[图片 2]"])
+
+    async def test_continuation_replays_current_images_but_not_earlier_tool_images(self):
+        current = {"role": "user", "content": [_text("这张图里是什么"), _image(b"current quote")]}
+        messages = [
+            {"role": "user", "content": [_image(b"old meme")]},
+            *_tool_image_messages(),
+            {"role": "assistant", "content": "旧工具回答"},
+            current,
+            *_tool_image_messages(),
+            {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "call_search_2", "type": "function",
+                "function": {"name": "lookup", "arguments": "{}"},
+            }]},
+            {"role": "tool", "tool_call_id": "call_search_2", "content": "second result"},
+        ]
+        # The first continuation ends with a tool image, the second with a text result.
+        for end in (-2, None):
+            with self.subTest(end=end):
+                await self._collect(_payload(messages=messages[:end]))
+                stats = await self.transport.request("test/stats", {})
+                text, *images = stats["last_prompt_blocks"]
+                self.assertEqual([base64.b64decode(b["data"]) for b in images], [b"current quote", b"tool photo"])
+                history, active = text["text"].split("以上是历史。下面是当前提问：", 1)
+                self.assertNotIn("[图片 1]", history)
+                self.assertIn("这张图里是什么\n[图片 1]", active)
+                self.assertIn("[Image from tool 'read_photo', path='/fixture.png']\n[图片 2]", active)
+                self.assertIn("photo ready", active)
+                if end is None:
+                    self.assertIn("second result", active)
 
     async def test_pure_image_turn_reaches_acp_session_prompt(self):
         raw = b"\x89PNG-pure"

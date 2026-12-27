@@ -16,6 +16,10 @@ _NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _MARKER_PREFIX = "WB_TOOL_CALLS:"
 _INLINE_MARKER_RE = re.compile(r"WB_TOOL_CALLS:[0-9a-f]{16}")
 _FOREIGN_TOOL_PREFIX = "]<]minimax"
+_FOREIGN_STARTS = (_FOREIGN_TOOL_PREFIX, "<tool_call:", "<tool_calls:", "</tool_call:", "</tool_calls:")
+_FOREIGN_START = re.compile("|".join(map(re.escape, _FOREIGN_STARTS)))
+_FOREIGN_PARTIAL_STARTS = frozenset(prefix[:i] for prefix in _FOREIGN_STARTS for i in range(1, len(prefix)))
+_MAX_PARTIAL_START = max(map(len, _FOREIGN_PARTIAL_STARTS))
 _FOREIGN_WRAPPER = re.compile(
     r"\]<\]minimax\[>\[<tool_call>\r?\n"
     r"(?:\]<\]minimax\[>\[</[0-9a-f]{12}>\r?\n)?"
@@ -24,38 +28,87 @@ _MAX_WRAPPED_CALL_CHARS = 256 * 1024
 
 
 class ForeignToolTextFilter:
-    """Never emit MiniMax protocol text; quarantine possible leading wrappers."""
+    """Strip foreign protocol; only the known leading MiniMax wrapper can be recovered."""
 
-    def __init__(self, *, recover_wrapped_call=False):
+    def __init__(self, *, recover_wrapped_call=False, tool_continuation=False):
         self._pending = ""
         self._leading = recover_wrapped_call
         self._wrapped = None
+        self._line = [] if tool_continuation else None
         self.blocked = False
+        self.native_blocked = False
 
-    def feed(self, chunk):
+    def feed(self, chunk, *, bridge=None):
+        if bridge is None:
+            return self._filter(chunk)
+
+        visible = ""
+        if not self.blocked and not bridge.collecting_call:
+            text = self._pending + chunk
+            match = _FOREIGN_START.search(text)
+            if match is not None:
+                # Let the bridge recognize its complete marker line before
+                # inspecting bytes that could be inside its JSON envelope.
+                boundary = text.rfind("\n", 0, match.start()) + 1 - len(self._pending)
+                if boundary > 0:
+                    visible = bridge.feed(self._filter(chunk[:boundary]))
+                    chunk = chunk[boundary:]
+
+        if not self.blocked and bridge.collecting_call:
+            text, self._pending = self._pending + chunk, ""
+            # The bridge validates the entire envelope before yielding calls.
+            return visible + bridge.feed(self._release_line(text))
+        return visible + bridge.feed(self._filter(chunk))
+
+    def _filter(self, chunk):
         if self.blocked:
             if self._wrapped is not None:
                 self._hold_wrapped(chunk)
             return ""
         text = self._pending + chunk
         self._pending = ""
-        start = text.find(_FOREIGN_TOOL_PREFIX)
-        if start >= 0:
+        match = _FOREIGN_START.search(text)
+        if match is not None:
+            start = match.start()
             self.blocked = True
+            if match[0] != _FOREIGN_TOOL_PREFIX:
+                self.native_blocked = True
+                # A native call may follow an internal action preview on the
+                # same line. Only earlier, complete lines can still be public.
+                end = text.rfind("\n", 0, start) + 1
+                if end:
+                    return self._release_line(text[:end])
+                if self._line is not None:
+                    self._line.clear()
+                return ""
             if self._leading and not text[:start].strip():
                 self._wrapped = []
                 self._wrapped_chars = 0
                 self._hold_wrapped(text[start:])
-            return text[:start]
-        # Only a possible delimiter split across ACP frames needs buffering.
-        for size in range(min(len(text), len(_FOREIGN_TOOL_PREFIX) - 1), 0, -1):
-            if text.endswith(_FOREIGN_TOOL_PREFIX[:size]):
+            return self._release_line(text[:start])
+        for size in range(min(len(text), _MAX_PARTIAL_START), 0, -1):
+            if text[-size:] in _FOREIGN_PARTIAL_STARTS:
                 self._pending = text[-size:]
                 text = text[:-size]
                 break
         if self._leading and text.strip():
             self._leading = False
-        return text
+        if self._line is None:
+            return text
+        # Delay just the unfinished line in a tool continuation, so an ACP
+        # frame boundary cannot make the preview visible before its tag.
+        head, newline, tail = text.rpartition("\n")
+        ready = self._release_line(head + newline) if newline else ""
+        if tail:
+            self._line.append(tail)
+        return ready
+
+    def _release_line(self, text):
+        if self._line is None:
+            return text
+        prefix = "".join(self._line)
+        self._line.clear()
+        return prefix + text
 
     def _hold_wrapped(self, text):
         self._wrapped_chars += len(text)
@@ -75,7 +128,7 @@ class ForeignToolTextFilter:
 
     def finish(self):
         tail, self._pending = self._pending, ""
-        return tail
+        return self._release_line(tail)
 
 
 def _bad(message, status=400):
@@ -192,6 +245,10 @@ class ToolBridge:
         ])
 
     # ---- streaming filter -------------------------------------------------
+
+    @property
+    def collecting_call(self):
+        return self._state == "call"
 
     def feed(self, chunk):
         if self._mode == "auto":
