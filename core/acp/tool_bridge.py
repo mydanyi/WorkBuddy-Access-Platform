@@ -38,7 +38,29 @@ class ForeignToolTextFilter:
         self.blocked = False
         self.native_blocked = False
 
-    def feed(self, chunk):
+    def feed(self, chunk, *, bridge=None):
+        if bridge is None:
+            return self._filter(chunk)
+
+        visible = ""
+        if not self.blocked and not bridge.collecting_call:
+            text = self._pending + chunk
+            match = _FOREIGN_START.search(text)
+            if match is not None:
+                # Let the bridge recognize its complete marker line before
+                # inspecting bytes that could be inside its JSON envelope.
+                boundary = text.rfind("\n", 0, match.start()) + 1 - len(self._pending)
+                if boundary > 0:
+                    visible = bridge.feed(self._filter(chunk[:boundary]))
+                    chunk = chunk[boundary:]
+
+        if not self.blocked and bridge.collecting_call:
+            text, self._pending = self._pending + chunk, ""
+            # The bridge validates the entire envelope before yielding calls.
+            return visible + bridge.feed(self._release_line(text))
+        return visible + bridge.feed(self._filter(chunk))
+
+    def _filter(self, chunk):
         if self.blocked:
             if self._wrapped is not None:
                 self._hold_wrapped(chunk)
@@ -223,6 +245,10 @@ class ToolBridge:
         ])
 
     # ---- streaming filter -------------------------------------------------
+
+    @property
+    def collecting_call(self):
+        return self._state == "call"
 
     def feed(self, chunk):
         if self._mode == "auto":

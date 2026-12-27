@@ -624,6 +624,31 @@ class ForeignToolProtocolTests(_Base):
                     payload = self._payload(messages=self._after_tool(), tools=[_SEARCH_MEMES_SCHEMA], tool_choice=choice)
                     await self._assert_no_answer_fails(lambda prompt: self._native_continuation(prompt, size=size), payload)
 
+    async def test_native_tags_inside_valid_tool_arguments_are_preserved(self):
+        arguments = {"query": 'literal "<tool_call:012345ab>" and </tool_calls:012345ab>'}
+        for choice, messages in (("required", None), ("auto", self._after_tool())):
+            for size in (1, 41, 4096):
+                with self.subTest(choice=choice, size=size):
+                    def respond(prompt):
+                        marker = _MARKER_RE.search(prompt).group()
+                        body = json.dumps([{"name": "search_memes", "arguments": arguments}])
+                        text = marker + body
+                        return [
+                            {"kind": "text", "text": text[i:i + size]}
+                            for i in range(0, len(text), size)
+                        ] + [{"kind": "done", "stop_reason": "end_turn"}]
+
+                    payload = self._payload(
+                        messages=messages, tools=[_SEARCH_MEMES_SCHEMA], tool_choice=choice
+                    )
+                    chunks = await self._drain(self._make_backend(respond), payload)
+                    self.assertEqual(_text_of(chunks), "")
+                    result = aggregate_chunks(chunks, payload)["choices"][0]
+                    self.assertEqual(result["finish_reason"], "tool_calls")
+                    call, = result["message"]["tool_calls"]
+                    self.assertEqual(call["function"]["name"], "search_memes")
+                    self.assertEqual(json.loads(call["function"]["arguments"]), arguments)
+
     async def test_native_continuation_errors_in_both_http_transports(self):
         gateway = Gateway(self._make_backend(self._native_continuation), api_key="fixture", rpm=60)
         await gateway.start()

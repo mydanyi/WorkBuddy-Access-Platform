@@ -561,9 +561,7 @@ class AcpChatBackend:
                             # session/update 可能把用户自己那条消息回吐一份；那不是
                             # 助手正文，混进来会让群里重复一遍提问。
                             continue
-                        text = text_filter.feed(update.get("text") or "")
-                        if text and bridge is not None:
-                            text = bridge.feed(text)
+                        text = text_filter.feed(update.get("text") or "", bridge=bridge)
                         if text:
                             delta = {"content": text}
                             emitted_text = True
